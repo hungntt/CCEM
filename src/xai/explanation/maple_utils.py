@@ -40,13 +40,8 @@ def min_max_normalize(x):
 
 
 def map_messidor_label(dr_str):
-    dr_str = str(dr_str).strip().upper()
-
-    for i in range(5):
-        if str(i) in dr_str:
-            return i
-
-    return 0
+    mapping = {"R0": 0, "R1": 1, "R2": 2, "R3": 3, "R4": 4, "R4A": 4}
+    return mapping[str(dr_str).strip().upper()]
 
 
 def predict_grade(raw_value, coef):
@@ -120,7 +115,7 @@ def calculate_localization_metrics(heatmap, mask_binary):
 
 
 def load_state_dict_safely(model, weight_path, device, use_cbam):
-    state_dict = torch.load(weight_path, map_location=device)
+    state_dict = torch.load(weight_path, map_location="cpu", weights_only=True)
 
     if isinstance(state_dict, dict) and "state_dict" in state_dict:
         state_dict = state_dict["state_dict"]
