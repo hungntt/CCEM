@@ -1,8 +1,5 @@
 # Cross-Protocol Analysis and Consensus-Calibrated Saliency Fusion for Diabetic Retinopathy Grading
 
-Code for the ICMHI 2027 paper *Cross-Protocol Analysis and Consensus-Calibrated Saliency Fusion for Diabetic
-Retinopathy Grading Under Label Shift and Attribution Disagreement*.
-
 A frozen EfficientNet-B7 + CBAM grader outputs a continuous DR severity score. The repository provides:
 
 - **Cross-protocol analysis** that reports score ranking, cutoff transfer and reference agreement separately. It
