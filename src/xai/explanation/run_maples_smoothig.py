@@ -67,6 +67,7 @@ class MaplesIGSmoothGradConfig:
     blur_sigma: float = 0.6
     alpha: float = 0.30
 
+    cuda_graph: bool = False
     heatmap_blur: bool = True
     heatmap_blur_ksize: int = 15
 
@@ -138,7 +139,7 @@ def run_maples_ig_smoothgrad_sample(config: MaplesIGSmoothGradConfig):
             f"Found validation split. Restricting to {len(valid_ids)} validation images."
         )
     else:
-        print_warning("No validation split found. Using all available MAPLES images.")
+        print_warning("Using the external test manifest.")
 
     model_name_timm = f"tf_efficientnet_{config.model_version.lower()}_ns"
 
@@ -156,12 +157,13 @@ def run_maples_ig_smoothgrad_sample(config: MaplesIGSmoothGradConfig):
         use_cbam=config.use_cbam,
     )
 
-    model = model.to(device).eval()
+    model = model.to(device=device, memory_format=torch.channels_last).eval()
 
     print_success(
         f"Model loaded: {model_name_timm} | CBAM: {config.use_cbam}"
     )
 
+    model.requires_grad_(False)
     igsg = IntegratedGradientsSmoothGradXAI(
         model=model,
         device=device,
@@ -175,11 +177,24 @@ def run_maples_ig_smoothgrad_sample(config: MaplesIGSmoothGradConfig):
         alpha=config.alpha,
     )
 
+    if config.cuda_graph:
+        if device != "cuda":
+            raise ValueError("CUDA graph mode requires CUDA")
+        from explanation.explainer.graph_gradients import GraphedInputGradients
+        igsg.ig.gradient_func = GraphedInputGradients()
+
     transform = get_valid_transforms(config.img_size)
 
-    true_labels_dict = get_true_labels_dict(config.maples_dir)
-    base_names = collect_maples_base_names(config.maples_dir, lesion_types)
+    from external import selected
+    images = selected()
+    base_names = list(images)
+    valid_ids = None
 
+    import json
+    from dataclasses import asdict
+    with open(os.path.join(config.output_dir, "config.json"), "w") as handle:
+        json.dump({**asdict(config), "seed": 42, "device": device, "opencv": cv2.__version__}, handle, indent=2)
+    torch.manual_seed(42)
     y_true_list = []
     y_pred_list = []
     rows = []
@@ -201,30 +216,20 @@ def run_maples_ig_smoothgrad_sample(config: MaplesIGSmoothGradConfig):
         if processed_count >= config.max_samples:
             break
 
-        if base_name not in true_labels_dict:
+        compact_path = os.path.join(npy_dir, base_name + "_IGSG_compact.npy")
+        if os.path.isfile(compact_path):
+            processed_count += 1
             continue
 
-        img_path = get_exact_image_path(base_name, config.messidor_img_dir)
-
-        if img_path is None:
-            continue
-
-        original_img = cv2.imread(img_path)
+        original_img = cv2.imread(str(images[base_name]))
 
         if original_img is None:
-            print_warning(f"Could not read image: {img_path}")
+            print_warning(f"Could not read image: {images[base_name]}")
             continue
 
         img_rgb = cv2.cvtColor(original_img, cv2.COLOR_BGR2RGB)
 
-        master_mask = load_maples_master_mask(
-            base_name=base_name,
-            maples_dir=config.maples_dir,
-            image_shape=img_rgb.shape,
-            lesion_types=lesion_types,
-        )
-
-        clean_img, clean_mask = crop_image_and_mask(img_rgb, master_mask)
+        clean_img, _ = crop_image_and_mask(img_rgb, img_rgb)
 
         clean_img = apply_clahe(clean_img)
 
@@ -236,26 +241,11 @@ def run_maples_ig_smoothgrad_sample(config: MaplesIGSmoothGradConfig):
 
         vis_img_float = np.float32(clean_img_resized) / 255.0
 
-        mask_binary = (
-            cv2.resize(
-                clean_mask,
-                (config.img_size, config.img_size),
-                interpolation=cv2.INTER_NEAREST,
-            )
-            > 127
-        ).astype(np.float32)
-
         input_tensor = transform(image=clean_img)["image"].unsqueeze(0).to(device)
 
-        with torch.no_grad():
-            raw_value = model(input_tensor).item()
 
-        pred_class = predict_grade(raw_value, coef)
-        true_class = true_labels_dict[base_name]
-
-        y_true_list.append(true_class)
-        y_pred_list.append(pred_class)
-
+        # Per-image seed makes continuation independent of already generated maps.
+        torch.manual_seed(42 + int(os.environ.get("XE_START", 0)) + base_names.index(base_name))
         raw_heatmap, target_class = igsg.generate_heatmap(
             input_tensor=input_tensor,
             target_class=0,
@@ -273,136 +263,14 @@ def run_maples_ig_smoothgrad_sample(config: MaplesIGSmoothGradConfig):
             suppress_optic_disc=True,
         )
 
-        overlay = igsg.overlay(vis_img_float, heatmap)
+        # overlay = igsg.overlay(vis_img_float, heatmap)
 
-        np.save(
-            os.path.join(npy_dir, f"{base_name}_IGSG_compact.npy"),
-            heatmap,
-        )
-
-        energy_score = auc_score = iou_score = np.nan
-
-        if np.sum(mask_binary) > 0:
-            energy_score, auc_score, iou_score = calculate_localization_metrics(
-                heatmap,
-                mask_binary,
-            )
-
-            metrics["Energy"].append(energy_score)
-            metrics["AUC"].append(auc_score)
-            metrics["IoU"].append(iou_score)
-
-        fig_path = os.path.join(
-            visuals_dir,
-            f"{base_name}_igsg_compact.png",
-        )
-
-        make_compact_sample_figure(
-            save_path=fig_path,
-            vis_img_float=vis_img_float,
-            mask_binary=mask_binary,
-            heatmap=heatmap,
-            overlay=overlay,
-            true_class=true_class,
-            pred_class=pred_class,
-            method_name="IG + SmoothGrad",
-        )
-
-        rows.append(
-            {
-                "Image_ID": base_name,
-                "True_Grade": true_class,
-                "Predicted_Grade": pred_class,
-                "Raw_Value": round(raw_value, 4),
-                "Target_Class": target_class,
-                "Energy": energy_score,
-                "AUC": auc_score,
-                "IoU": iou_score,
-                "NT_Samples": config.nt_samples,
-                "Stdevs": config.stdevs,
-                "N_Steps": config.n_steps,
-                "NT_Type": config.nt_type,
-                "Attribution_Mode": config.attribution_mode,
-                "Keep_Percentile": config.keep_percentile,
-                "Gamma": config.gamma,
-                "Blur_Sigma": config.blur_sigma,
-            }
-        )
-
+        assert heatmap.shape == (600, 600) and np.isfinite(heatmap).all()
+        temporary = compact_path + ".tmp.npy"
+        np.save(temporary, heatmap)
+        os.replace(temporary, compact_path)
         processed_count += 1
-
-        print(
-            f"   [DONE] {processed_count}: {base_name} | "
-            f"true={true_class}, pred={pred_class}, "
-            f"IoU={iou_score:.4f}, Energy={energy_score:.4f}, AUC={auc_score:.4f}"
-        )
-
-    csv_path = os.path.join(config.output_dir, "igsg_results.csv")
-    pd.DataFrame(rows).to_csv(csv_path, index=False)
-
-    qwk_score = (
-        cohen_kappa_score(y_true_list, y_pred_list, weights="quadratic")
-        if len(y_true_list) > 1
-        else 0.0
-    )
-
-    acc_score = accuracy_score(y_true_list, y_pred_list) if y_true_list else 0.0
-
-    report_path = os.path.join(config.output_dir, "igsg_report.txt")
-
-    mean_energy = np.mean(metrics["Energy"]) if metrics["Energy"] else float("nan")
-    mean_auc = np.mean(metrics["AUC"]) if metrics["AUC"] else float("nan")
-    mean_iou = np.mean(metrics["IoU"]) if metrics["IoU"] else float("nan")
-
-    report_content = f"""
-====================================================================================================
-                            COMPACT IG + SMOOTHGRAD MAPLES REPORT
-====================================================================================================
-Total Images Explained : {processed_count}
-
-[1] CLASSIFICATION PERFORMANCE
-    Accuracy Score     : {acc_score:.4f}
-    QWK Score          : {qwk_score:.4f}
-
-[2] COMPACT IG + SMOOTHGRAD LOCALIZATION
-    Mean Energy        : {mean_energy:.4f}
-    Mean AUC-ROC       : {mean_auc:.4f}
-    Mean IoU           : {mean_iou:.4f}
-
-[3] SETTINGS
-    Model              : EfficientNet-{config.model_version.upper()}
-    CBAM               : {config.use_cbam}
-    Image Size         : {config.img_size}
-    NT Samples         : {config.nt_samples}
-    Noise Stdev        : {config.stdevs}
-    IG Steps           : {config.n_steps}
-    NT Type            : {config.nt_type}
-    Attribution Mode   : {config.attribution_mode}
-    Keep Percentile    : {config.keep_percentile}
-    Gamma              : {config.gamma}
-    Blur Sigma         : {config.blur_sigma}
-    Alpha              : {config.alpha}
-
-[4] OUTPUTS
-    Visuals            : {visuals_dir}
-    Heatmaps           : {npy_dir}
-    CSV                : {csv_path}
-====================================================================================================
-"""
-
-    print(report_content)
-
-    with open(report_path, "w") as f:
-        f.write(report_content)
-
-    return {
-        "output_dir": config.output_dir,
-        "visuals_dir": visuals_dir,
-        "npy_dir": npy_dir,
-        "csv_path": csv_path,
-        "report_path": report_path,
-        "processed_count": processed_count,
-    }
+        print(f"{processed_count}/{len(base_names)} {base_name}", flush=True)
 
 
 def parse_args():
@@ -447,6 +315,7 @@ def parse_args():
     parser.add_argument("--blur_sigma", type=float, default=0.6)
     parser.add_argument("--alpha", type=float, default=0.30)
 
+    parser.add_argument("--cuda_graph", action="store_true")
     parser.add_argument("--heatmap_blur", action="store_true")
     parser.add_argument("--no_heatmap_blur", action="store_true")
     parser.add_argument("--heatmap_blur_ksize", type=int, default=15)
@@ -486,6 +355,7 @@ def main():
         gamma=args.gamma,
         blur_sigma=args.blur_sigma,
         alpha=args.alpha,
+        cuda_graph=args.cuda_graph,
         heatmap_blur=heatmap_blur,
         heatmap_blur_ksize=args.heatmap_blur_ksize,
         messidor_img_dir=args.messidor_img_dir,
@@ -493,13 +363,9 @@ def main():
         output_dir=args.output_dir,
     )
 
-    result = run_maples_ig_smoothgrad_sample(config)
+    run_maples_ig_smoothgrad_sample(config)
 
     print("\nDone.")
-    print(f"Visuals:  {result['visuals_dir']}")
-    print(f"Heatmaps: {result['npy_dir']}")
-    print(f"CSV:      {result['csv_path']}")
-    print(f"Report:   {result['report_path']}")
 
 
 if __name__ == "__main__":
