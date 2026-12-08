@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 
 # ==========================================
-# 1. HÀM CẮT VIỀN ĐEN (Bỏ vùng tối vô ích)
+# 1. CROP
 # ==========================================
 def crop_image_from_gray(img, tol=7):
     if img.ndim == 2:
@@ -13,7 +13,7 @@ def crop_image_from_gray(img, tol=7):
         mask = gray_img > tol
         
         check_shape = img[:,:,0][np.ix_(mask.any(1), mask.any(0))].shape[0]
-        if (check_shape == 0): # Nếu ảnh quá tối, trả về ảnh gốc
+        if (check_shape == 0):
             return img 
         else:
             img1 = img[:,:,0][np.ix_(mask.any(1), mask.any(0))]
@@ -23,18 +23,15 @@ def crop_image_from_gray(img, tol=7):
         return img
 
 # ==========================================
-# 2. HÀM CÂN BẰNG SÁNG VÀ LÀM RÕ MẠCH MÁU
+# 2. CLAHE
 # ==========================================
 def apply_clahe(img):
-    # Chuyển từ RGB sang LAB
     lab = cv2.cvtColor(img, cv2.COLOR_RGB2LAB)
     l, a, b = cv2.split(lab)
     
-    # Apply CLAHE lên kênh L (Lightness)
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     cl = clahe.apply(l)
     
-    # Gộp lại và chuyển về RGB
     limg = cv2.merge((cl, a, b))
     final_img = cv2.cvtColor(limg, cv2.COLOR_LAB2RGB)
     

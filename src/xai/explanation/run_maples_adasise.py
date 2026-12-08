@@ -141,7 +141,7 @@ def run_maples_adasise_sample(config: MaplesAdaSiseConfig):
             f"Found validation split. Restricting to {len(valid_ids)} validation images."
         )
     else:
-        print_warning("No validation split found. Using all available MAPLES images.")
+        print_warning("Using the external test manifest.")
 
     model_name_timm = f"tf_efficientnet_{config.model_version.lower()}_ns"
 
@@ -159,7 +159,7 @@ def run_maples_adasise_sample(config: MaplesAdaSiseConfig):
         use_cbam=config.use_cbam,
     )
 
-    model = model.to(device).eval()
+    model = model.to(device=device, memory_format=torch.channels_last).eval()
 
     print_success(
         f"Model loaded: {model_name_timm} | CBAM: {config.use_cbam}"
@@ -196,9 +196,16 @@ def run_maples_adasise_sample(config: MaplesAdaSiseConfig):
 
     transform = get_valid_transforms(config.img_size)
 
-    true_labels_dict = get_true_labels_dict(config.maples_dir)
-    base_names = collect_maples_base_names(config.maples_dir, lesion_types)
+    from external import selected
+    images = selected()
+    base_names = list(images)
+    valid_ids = None
 
+    import json
+    from dataclasses import asdict
+    with open(os.path.join(config.output_dir, "config.json"), "w") as handle:
+        json.dump({**asdict(config), "seed": 42, "device": device, "opencv": cv2.__version__}, handle, indent=2)
+    torch.manual_seed(42)
     y_true_list = []
     y_pred_list = []
     rows = []
@@ -220,30 +227,20 @@ def run_maples_adasise_sample(config: MaplesAdaSiseConfig):
         if processed_count >= config.max_samples:
             break
 
-        if base_name not in true_labels_dict:
+        compact_path = os.path.join(npy_dir, base_name + "_AdaSISE_compact.npy")
+        if os.path.isfile(compact_path):
+            processed_count += 1
             continue
 
-        img_path = get_exact_image_path(base_name, config.messidor_img_dir)
-
-        if img_path is None:
-            continue
-
-        original_img = cv2.imread(img_path)
+        original_img = cv2.imread(str(images[base_name]))
 
         if original_img is None:
-            print_warning(f"Could not read image: {img_path}")
+            print_warning(f"Could not read image: {images[base_name]}")
             continue
 
         img_rgb = cv2.cvtColor(original_img, cv2.COLOR_BGR2RGB)
 
-        master_mask = load_maples_master_mask(
-            base_name=base_name,
-            maples_dir=config.maples_dir,
-            image_shape=img_rgb.shape,
-            lesion_types=lesion_types,
-        )
-
-        clean_img, clean_mask = crop_image_and_mask(img_rgb, master_mask)
+        clean_img, _ = crop_image_and_mask(img_rgb, img_rgb)
 
         clean_img = apply_clahe(clean_img)
 
@@ -255,25 +252,8 @@ def run_maples_adasise_sample(config: MaplesAdaSiseConfig):
 
         vis_img_float = np.float32(clean_img_resized) / 255.0
 
-        mask_binary = (
-            cv2.resize(
-                clean_mask,
-                (config.img_size, config.img_size),
-                interpolation=cv2.INTER_NEAREST,
-            )
-            > 127
-        ).astype(np.float32)
-
         input_tensor = transform(image=clean_img)["image"].unsqueeze(0).to(device)
 
-        with torch.no_grad():
-            raw_value = model(input_tensor).item()
-
-        pred_class = predict_grade(raw_value, coef)
-        true_class = true_labels_dict[base_name]
-
-        y_true_list.append(true_class)
-        y_pred_list.append(pred_class)
 
         raw_heatmap, target_class, debug = adasise.generate_heatmap(
             input_tensor=input_tensor,
@@ -291,143 +271,14 @@ def run_maples_adasise_sample(config: MaplesAdaSiseConfig):
             suppress_optic_disc=True,
         )
 
-        overlay = adasise.overlay(vis_img_float, heatmap)
+        # overlay = adasise.overlay(vis_img_float, heatmap)
 
-        np.save(
-            os.path.join(npy_dir, f"{base_name}_AdaSISE_compact.npy"),
-            heatmap,
-        )
-
-        energy_score = auc_score = iou_score = np.nan
-
-        if np.sum(mask_binary) > 0:
-            energy_score, auc_score, iou_score = calculate_localization_metrics(
-                heatmap,
-                mask_binary,
-            )
-
-            metrics["Energy"].append(energy_score)
-            metrics["AUC"].append(auc_score)
-            metrics["IoU"].append(iou_score)
-
-        fig_path = os.path.join(
-            visuals_dir,
-            f"{base_name}_adasise_compact.png",
-        )
-
-        make_compact_sample_figure(
-            save_path=fig_path,
-            vis_img_float=vis_img_float,
-            mask_binary=mask_binary,
-            heatmap=heatmap,
-            overlay=overlay,
-            true_class=true_class,
-            pred_class=pred_class,
-            method_name="Ada-SISE",
-        )
-
-        rows.append(
-            {
-                "Image_ID": base_name,
-                "True_Grade": true_class,
-                "Predicted_Grade": pred_class,
-                "Raw_Value": round(raw_value, 4),
-                "Target_Class": target_class,
-                "Layer_Maps": debug.get("num_layer_maps", 0),
-                "Energy": energy_score,
-                "AUC": auc_score,
-                "IoU": iou_score,
-                "Target_Layer_Mode": config.target_layer_mode,
-                "Keep_Percentile": config.keep_percentile,
-                "Gamma": config.gamma,
-                "Blur_Sigma": config.blur_sigma,
-                "Mask_Power": config.mask_power,
-                "Max_Mask_Area_Ratio": config.max_mask_area_ratio,
-                "Min_Mask_Area_Ratio": config.min_mask_area_ratio,
-                "Otsu_Relax_Factor": config.otsu_relax_factor,
-                "Min_Selected_Channels": config.min_selected_channels,
-                "Max_Selected_Channels": config.max_selected_channels,
-            }
-        )
-
+        assert heatmap.shape == (600, 600) and np.isfinite(heatmap).all()
+        temporary = compact_path + ".tmp.npy"
+        np.save(temporary, heatmap)
+        os.replace(temporary, compact_path)
         processed_count += 1
-
-        print(
-            f"   [DONE] {processed_count}: {base_name} | "
-            f"true={true_class}, pred={pred_class}, "
-            f"IoU={iou_score:.4f}, Energy={energy_score:.4f}, AUC={auc_score:.4f}"
-        )
-
-    csv_path = os.path.join(config.output_dir, "adasise_results.csv")
-    pd.DataFrame(rows).to_csv(csv_path, index=False)
-
-    qwk_score = (
-        cohen_kappa_score(y_true_list, y_pred_list, weights="quadratic")
-        if len(y_true_list) > 1
-        else 0.0
-    )
-
-    acc_score = accuracy_score(y_true_list, y_pred_list) if y_true_list else 0.0
-
-    report_path = os.path.join(config.output_dir, "adasise_report.txt")
-
-    mean_energy = np.mean(metrics["Energy"]) if metrics["Energy"] else float("nan")
-    mean_auc = np.mean(metrics["AUC"]) if metrics["AUC"] else float("nan")
-    mean_iou = np.mean(metrics["IoU"]) if metrics["IoU"] else float("nan")
-
-    report_content = f"""
-====================================================================================================
-                                COMPACT ADASISE MAPLES REPORT
-====================================================================================================
-Total Images Explained : {processed_count}
-
-[1] CLASSIFICATION PERFORMANCE
-    Accuracy Score     : {acc_score:.4f}
-    QWK Score          : {qwk_score:.4f}
-
-[2] COMPACT ADASISE LOCALIZATION
-    Mean Energy        : {mean_energy:.4f}
-    Mean AUC-ROC       : {mean_auc:.4f}
-    Mean IoU           : {mean_iou:.4f}
-
-[3] SETTINGS
-    Model              : EfficientNet-{config.model_version.upper()}
-    CBAM               : {config.use_cbam}
-    Target Layer Mode  : {config.target_layer_mode}
-    Image Size         : {config.img_size}
-    Keep Percentile    : {config.keep_percentile}
-    Gamma              : {config.gamma}
-    Blur Sigma         : {config.blur_sigma}
-    Alpha              : {config.alpha}
-    Mask Power         : {config.mask_power}
-    Max Mask Area      : {config.max_mask_area_ratio}
-    Min Mask Area      : {config.min_mask_area_ratio}
-    Otsu Relax Factor  : {config.otsu_relax_factor}
-    Min Selected Ch.   : {config.min_selected_channels}
-    Max Selected Ch.   : {config.max_selected_channels}
-
-[4] OUTPUTS
-    Visuals            : {visuals_dir}
-    Heatmaps           : {npy_dir}
-    CSV                : {csv_path}
-====================================================================================================
-"""
-
-    print(report_content)
-
-    with open(report_path, "w") as f:
-        f.write(report_content)
-
-    adasise.remove_hook()
-
-    return {
-        "output_dir": config.output_dir,
-        "visuals_dir": visuals_dir,
-        "npy_dir": npy_dir,
-        "csv_path": csv_path,
-        "report_path": report_path,
-        "processed_count": processed_count,
-    }
+        print(f"{processed_count}/{len(base_names)} {base_name}", flush=True)
 
 
 def parse_args():
@@ -497,13 +348,9 @@ def main():
         output_dir=args.output_dir,
     )
 
-    result = run_maples_adasise_sample(config)
+    run_maples_adasise_sample(config)
 
     print("\nDone.")
-    print(f"Visuals:  {result['visuals_dir']}")
-    print(f"Heatmaps: {result['npy_dir']}")
-    print(f"CSV:      {result['csv_path']}")
-    print(f"Report:   {result['report_path']}")
 
 
 if __name__ == "__main__":
