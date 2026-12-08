@@ -1,4 +1,4 @@
-# Cross-Protocol Analysis and Consensus-Calibrated Saliency Fusion for Diabetic Retinopathy Grading
+# Cross-Protocol Analysis and Consensus-Calibrated Explanation Fusion for Diabetic Retinopathy Grading Under Label Shift and Attribution Disagreement
 
 A frozen EfficientNet-B7 + CBAM grader outputs a continuous DR severity score. The repository provides:
 
